@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
@@ -9,8 +10,10 @@ import requests
 
 FARM_DIR = "FARM"
 FARM_PREFIX = "FARM_"
-TIMEOUT = 10
+TIMEOUT = 25
 UPLOAD_TIMEOUT = 600
+UPLOAD_ATTEMPTS = 3
+UPLOAD_RETRY_DELAYS = (2.0, 5.0)
 NOZZLE_SCAN_BYTES = 2 * 1024 * 1024
 
 NAME_PATTERN = re.compile(r"^N\d+\.gcode$")
@@ -96,10 +99,15 @@ def _client(session):
 
 
 def _get(client, url: str):
-    try:
-        return client.get(url, timeout=TIMEOUT)
-    except requests.RequestException as exc:
-        raise FarmFileError(f"Не удалось получить список файлов: {exc}") from exc
+    last: requests.RequestException | None = None
+    for attempt in range(2):
+        if attempt:
+            time.sleep(1.0)
+        try:
+            return client.get(url, timeout=TIMEOUT)
+        except requests.RequestException as exc:
+            last = exc
+    raise FarmFileError(f"Не удалось получить список файлов: {last}") from last
 
 
 def _directory_entries(client, printer, rel: str) -> tuple[list[dict], list[str]] | None:
@@ -192,24 +200,50 @@ def _list_folder_recursive(client, printer) -> list[dict]:
     return items
 
 
+def _response_size(response) -> int | None:
+    try:
+        size = int(response.json()["item"]["size"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    return size if size >= 0 else None
+
+
 def _post_upload(client, printer, file_path: Path, remote: str, folder: str | None):
     try:
-        handle = open(file_path, "rb")
+        size = file_path.stat().st_size
     except OSError as exc:
         raise FarmFileError(f"Файл недоступен: {exc}") from exc
-    with handle:
-        data = {"root": "gcodes"}
-        if folder is not None:
-            data["path"] = folder
+    data = {"root": "gcodes"}
+    if folder is not None:
+        data["path"] = folder
+    url = f"{printer.base_url}/server/files/upload"
+    last_error = ""
+    for attempt in range(UPLOAD_ATTEMPTS):
+        if attempt:
+            time.sleep(UPLOAD_RETRY_DELAYS[min(attempt - 1, len(UPLOAD_RETRY_DELAYS) - 1)])
         try:
-            return client.post(
-                f"{printer.base_url}/server/files/upload",
-                data=data,
-                files={"file": (remote, handle)},
-                timeout=UPLOAD_TIMEOUT,
-            )
+            with open(file_path, "rb") as handle:
+                response = client.post(
+                    url,
+                    data=data,
+                    files={"file": (remote, handle)},
+                    timeout=UPLOAD_TIMEOUT,
+                )
+        except OSError as exc:
+            raise FarmFileError(f"Файл недоступен: {exc}") from exc
         except requests.RequestException as exc:
-            raise FarmFileError(f"Не удалось загрузить файл {remote}: {exc}") from exc
+            last_error = str(exc)
+            continue
+        if response.status_code >= 500:
+            last_error = f"HTTP {response.status_code}"
+            continue
+        if response.status_code == 201:
+            remote_size = _response_size(response)
+            if remote_size is not None and remote_size != size:
+                last_error = f"на принтере {remote_size} байт вместо {size}"
+                continue
+        return response
+    raise FarmFileError(f"Не удалось загрузить файл {remote}: {last_error}")
 
 
 def upload_to_farm(printer, file_path, name: str, mode: str, nozzle=None, session=None) -> str:

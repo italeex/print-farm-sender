@@ -17,6 +17,7 @@ class FakeFileServer:
     def __init__(self, *, folder_broken=False, upload_status=0):
         self.folder_broken = folder_broken
         self.upload_status = upload_status
+        self.upload_fail_times = -1
         self.store = {}
         self.requests = []
         self.port = 0
@@ -97,7 +98,9 @@ class FakeFileServer:
             def do_POST(self):
                 path, _ = self._path()
                 if path == "/server/files/upload":
-                    if fake.upload_status:
+                    if fake.upload_status and fake.upload_fail_times != 0:
+                        if fake.upload_fail_times > 0:
+                            fake.upload_fail_times -= 1
                         self._send_json({"error": "boom"}, status=fake.upload_status)
                         return
                     length = int(self.headers.get("Content-Length") or 0)
@@ -302,6 +305,16 @@ class FilesTests(unittest.TestCase):
         src = make_gcode(self.tmp.name)
         with self.assertRaises(ff.FarmFileError):
             ff.upload_to_farm(printer, src, "N7.gcode", "prefix")
+
+    def test_upload_retries_after_server_error(self):
+        import farm_files as ff
+        server = self.start_server(upload_status=500)
+        server.upload_fail_times = 1
+        printer = server.printer()
+        src = make_gcode(self.tmp.name)
+        self.assertEqual(ff.upload_to_farm(printer, src, "N7.gcode", "prefix"), "prefix")
+        posts = [item for item in server.requests if item[0] == "POST"]
+        self.assertEqual(len(posts), 2)
 
 
 if __name__ == "__main__":
