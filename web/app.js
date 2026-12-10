@@ -5,6 +5,7 @@ const POLL_JOB_MS = 1000;
 const FETCH_TIMEOUT_MS = 5000;
 const API_TIMEOUT_MS = 8000;
 const FS_TIMEOUT_MS = 15000;
+const UPLOAD_DIALOG_TIMEOUT_MS = 600000;
 const BROWSE_TIMEOUT_MS = 300000;
 const TOAST_MS = 5000;
 const HEARTBEAT_MS = 10000;
@@ -90,6 +91,7 @@ const state = {
 const cards = new Map();
 const actionBusy = new Set();
 const modalStack = [];
+const uploadRows = new Map();
 const journalIndexes = new Set();
 let templateEl = null;
 let cardsEl = null;
@@ -273,6 +275,11 @@ let fileRefreshEl = null;
 let fileDeleteSelectedEl = null;
 let fileDeleteAllEl = null;
 let fileSyncEl = null;
+let modalUpload = null;
+let uploadTitleEl = null;
+let uploadSummaryEl = null;
+let uploadBodyEl = null;
+let uploadFootEl = null;
 let shiftDateEl = null;
 let shiftTodayEl = null;
 let shiftRefreshEl = null;
@@ -4820,6 +4827,200 @@ async function fileRunBatches(kind, jobs, progressWord, prefill) {
   else toast(progressWord + ": " + ok + ".");
 }
 
+function uploadRowStatus(entry) {
+  if (!entry.total) return "всё актуально";
+  if (entry.state === "running") {
+    return "идёт загрузка…" + (entry.failed ? " · ошибок " + entry.failed : "");
+  }
+  if (entry.state === "queued" && entry.done < entry.total) return "в очереди";
+  const chunks = [];
+  if (entry.ok) chunks.push("готово " + entry.ok);
+  if (entry.skipped) chunks.push("пропущено " + entry.skipped + " (печатается)");
+  if (entry.failed) chunks.push("ошибок " + entry.failed);
+  let text = chunks.length ? chunks.join(" · ") : "готово";
+  if (entry.failed && entry.errors.length) text += " — " + entry.errors[0];
+  return text;
+}
+
+function renderUploadRow(entry) {
+  if (!entry) return;
+  entry.filesCell.textContent = entry.total ? entry.done + "/" + entry.total : "—";
+  entry.statusCell.textContent = uploadRowStatus(entry);
+  entry.statusCell.classList.toggle("file-bad", entry.failed > 0);
+  entry.statusCell.title = entry.errors.join("\n");
+}
+
+function renderUploadSummary(completed, total, failed) {
+  if (!uploadSummaryEl) return;
+  let text = "Обработано " + completed + " из " + total;
+  if (failed) text += " · ошибок " + failed;
+  uploadSummaryEl.textContent = text;
+}
+
+function uploadDialogOpen(title, printers, totals, skips) {
+  if (!modalUpload) return;
+  setText(uploadTitleEl, title);
+  uploadBodyEl.textContent = "";
+  setText(uploadFootEl, "—");
+  setText(uploadSummaryEl, "Подготовка…");
+  uploadRows.clear();
+  for (const key of printers) {
+    const row = document.createElement("tr");
+    const nameCell = document.createElement("td");
+    nameCell.textContent = printerTitle(key);
+    const statusCell = document.createElement("td");
+    statusCell.className = "upload-status";
+    const filesCell = document.createElement("td");
+    filesCell.className = "upload-files";
+    row.appendChild(nameCell);
+    row.appendChild(statusCell);
+    row.appendChild(filesCell);
+    uploadBodyEl.appendChild(row);
+    const skip = skips.get(key) || 0;
+    const entry = {
+      statusCell: statusCell,
+      filesCell: filesCell,
+      total: totals.get(key) || 0,
+      done: skip,
+      ok: 0,
+      skipped: skip,
+      failed: 0,
+      errors: [],
+      state: "queued",
+    };
+    uploadRows.set(key, entry);
+    renderUploadRow(entry);
+  }
+  openModal(modalUpload);
+}
+
+async function runUploadPool(items, limit, worker) {
+  let index = 0;
+  const size = Math.min(limit, items.length);
+  const runners = [];
+  for (let slot = 0; slot < size; slot += 1) {
+    runners.push((async function () {
+      while (index < items.length) {
+        const item = items[index];
+        index += 1;
+        await worker(item);
+      }
+    })());
+  }
+  await Promise.all(runners);
+}
+
+async function uploadOneFile(part, key) {
+  try {
+    const data = await requestJSON("/api/files/upload", {
+      method: "POST",
+      body: { parts: [part], printers: [key] },
+      timeout: UPLOAD_DIALOG_TIMEOUT_MS,
+    });
+    const rows = data && Array.isArray(data.results) ? data.results : [];
+    for (const row of rows) {
+      if (row && String(row.printer) === String(key)) return row;
+    }
+    return { ok: false, error: "Сервер не вернул статус загрузки." };
+  } catch (error) {
+    return { ok: false, error: errorText(error, "Не удалось загрузить файл.") };
+  }
+}
+
+function uploadRowIsPrintingSkip(row) {
+  return Boolean(row && row.error && String(row.error).indexOf("сейчас печатается") !== -1);
+}
+
+async function fileRunUpload(printers, jobs, skippedRows, title, doneWord) {
+  state.fileBusy = true;
+  updateFileActions();
+  const queues = new Map();
+  const totals = new Map();
+  const skips = new Map();
+  for (const key of printers) {
+    queues.set(key, []);
+    totals.set(key, 0);
+  }
+  for (const job of jobs) {
+    for (const key of job.printers) {
+      const queue = queues.get(key);
+      if (!queue) continue;
+      queue.push(String(job.part));
+      totals.set(key, (totals.get(key) || 0) + 1);
+    }
+  }
+  for (const row of skippedRows) {
+    const key = String(row.printer);
+    if (!queues.has(key)) continue;
+    skips.set(key, (skips.get(key) || 0) + 1);
+    totals.set(key, (totals.get(key) || 0) + 1);
+  }
+  uploadDialogOpen(title, printers, totals, skips);
+  const total = totals.size
+    ? Array.from(totals.values()).reduce(function (sum, value) {
+        return sum + value;
+      }, 0)
+    : 0;
+  let completed = 0;
+  for (const value of skips.values()) completed += value;
+  let failed = 0;
+  renderUploadSummary(completed, total, failed);
+  const keys = Array.from(queues.keys());
+  await runUploadPool(keys, 3, async function (key) {
+    const entry = uploadRows.get(key);
+    if (!entry) return;
+    entry.state = "running";
+    renderUploadRow(entry);
+    for (const part of queues.get(key)) {
+      const row = await uploadOneFile(part, key);
+      if (row && row.ok) {
+        entry.ok += 1;
+      } else if (uploadRowIsPrintingSkip(row)) {
+        entry.skipped += 1;
+      } else {
+        entry.failed += 1;
+        entry.errors.push(String((row && row.error) || "Ошибка загрузки"));
+        failed += 1;
+      }
+      entry.done += 1;
+      completed += 1;
+      renderUploadRow(entry);
+      renderUploadSummary(completed, total, failed);
+    }
+    entry.state = "finished";
+    renderUploadRow(entry);
+  });
+  let okCount = 0;
+  let skippedCount = 0;
+  for (const entry of uploadRows.values()) {
+    okCount += entry.ok;
+    skippedCount += entry.skipped;
+  }
+  setText(uploadSummaryEl, "Готово. Обработано " + completed + " из " + total + ".");
+  setText(
+    uploadFootEl,
+    "Загружено: " + okCount + " · пропущено: " + skippedCount + " · ошибок: " + failed
+  );
+  state.fileBusy = false;
+  updateFileActions();
+  await loadCatalog();
+  const skippedText = skippedCount ? " Пропущено: " + skippedCount + " (печатается)." : "";
+  if (failed && okCount) {
+    toast(doneWord + ": успешно " + okCount + ", ошибок " + failed + "." + skippedText, "warn");
+  } else if (failed) {
+    const first = Array.from(uploadRows.values()).find(function (entry) {
+      return entry.errors.length;
+    });
+    toast(first ? first.errors[0] : "Операция не выполнена.", "error");
+  } else if (skippedCount && okCount) {
+    toast(doneWord + ": " + okCount + "." + skippedText);
+  } else if (skippedCount) {
+    toast("Пропущено: " + skippedCount + " (печатается).");
+  } else {
+    toast(doneWord + ": " + okCount + ".");
+  }
+}
+
 async function fileDistribute() {
   if (state.fileBusy) return;
   const parts = selectedCatalogParts().filter(function (item) {
@@ -4838,7 +5039,7 @@ async function fileDistribute() {
     for (const key of split.skipped) skipped.push(fileSkippedRow(key, part));
     if (split.targets.length) jobs.push({ part: part, printers: split.targets });
   }
-  await fileRunBatches("upload", jobs, "Разложено", skipped);
+  await fileRunUpload(printers, jobs, skipped, "Загрузка файлов", "Загружено");
 }
 
 async function fileRefreshMissing() {
@@ -4868,7 +5069,7 @@ async function fileRefreshMissing() {
     toast("Всё актуально.", "info");
     return;
   }
-  await fileRunBatches("upload", jobs, "Обновлено", skipped);
+  await fileRunUpload(printers, jobs, skipped, "Обновление файлов", "Обновлено");
 }
 
 async function fileDelete(everywhere) {
@@ -5152,6 +5353,11 @@ function init() {
   matrixEmptyEl = document.getElementById("matrix-empty");
   fileSummaryEl = document.getElementById("file-action-summary");
   fileResultEl = document.getElementById("file-result");
+  modalUpload = document.getElementById("modal-upload");
+  uploadTitleEl = document.getElementById("modal-upload-title");
+  uploadSummaryEl = document.getElementById("upload-summary");
+  uploadBodyEl = document.getElementById("upload-body");
+  uploadFootEl = document.getElementById("upload-foot");
   fileRowsAllEl = document.getElementById("file-rows-all");
   fileRowsNoneEl = document.getElementById("file-rows-none");
   fileDistributeEl = document.getElementById("file-distribute");

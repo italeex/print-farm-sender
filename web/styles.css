@@ -925,6 +925,9 @@ body.compact .grid { gap: 10px; }
 }
 .file-result .file-result-title { font-weight: 600; margin-bottom: 4px; }
 .file-result .file-bad { color: #ff9b9b; }
+.upload-status { max-width: 46ch; overflow-wrap: anywhere; }
+.upload-status.file-bad { color: #ff9b9b; }
+.upload-files { white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 /* toasts */
 .toasts {

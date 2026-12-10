@@ -330,6 +330,31 @@
   </div>
 </div>
 
+<div class="modal" id="modal-upload" role="dialog" aria-modal="true" aria-labelledby="modal-upload-title" hidden>
+  <div class="modal-card wide">
+    <header class="modal-head">
+      <h2 id="modal-upload-title">Загрузка файлов</h2>
+      <button class="icon-btn" type="button" data-close aria-label="Закрыть">×</button>
+    </header>
+    <div class="modal-body">
+      <p class="tab-note" id="upload-summary" role="status" aria-live="polite">Подготовка…</p>
+      <div class="printing-table-wrap">
+        <table class="printing-table" id="upload-table">
+          <thead>
+            <tr><th scope="col">Принтер</th><th scope="col">Статус</th><th scope="col">Файлы</th></tr>
+          </thead>
+          <tbody id="upload-body"></tbody>
+        </table>
+      </div>
+    </div>
+    <footer class="modal-foot">
+      <span id="upload-foot">—</span>
+      <span class="spacer"></span>
+      <button class="btn" type="button" data-close>Закрыть</button>
+    </footer>
+  </div>
+</div>
+
 <div class="modal" id="modal-printers" role="dialog" aria-modal="true" aria-labelledby="modal-printers-title" hidden>
   <div class="modal-card">
     <header class="modal-head">
