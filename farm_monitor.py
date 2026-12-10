@@ -5,9 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from urllib.parse import quote
 
-import requests
-
-from farm_core import AppConfig, Printer
+from farm_core import AppConfig, Printer, local_session
 from farm_errors import ErrorInfo, parse_error
 from farm_net import detect_ui
 from farm_parts import parse_parts_bytes
@@ -339,7 +337,7 @@ class FarmMonitor:
     def _session(self):
         session = getattr(self._local, "session", None)
         if session is None:
-            session = requests.Session()
+            session = local_session()
             self._local.session = session
             with self._lock:
                 self._sessions.append(session)

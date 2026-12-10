@@ -28,6 +28,14 @@ CONFIG_PATH = APP_DIR / "printers.json"
 CREALITY_HOME = Path(os.environ.get("APPDATA", "")) / "Creality" / "Creality Print"
 
 
+def local_session() -> requests.Session:
+    """Session for LAN printers: never use system or environment proxy."""
+    session = requests.Session()
+    session.trust_env = False
+    session.proxies = {}
+    return session
+
+
 class ConfigError(Exception):
     pass
 
@@ -336,8 +344,9 @@ class ProgressFile:
 
 def probe_printer(printer: Printer, timeout: float = 1.5) -> bool:
     try:
-        response = requests.get(f"{printer.base_url}{INFO_PATH}", timeout=timeout)
-        return response.status_code == 200
+        with local_session() as session:
+            response = session.get(f"{printer.base_url}{INFO_PATH}", timeout=timeout)
+            return response.status_code == 200
     except requests.RequestException:
         return False
 
@@ -354,11 +363,15 @@ def print_action(printer: Printer, action: str, *, session=None, timeout: float 
     path = CONTROL_PATHS.get(action)
     if path is None:
         raise ControlError(f"Неизвестное действие: {action}")
-    client = session or requests
+    own_client = session is None
+    client = session or local_session()
     try:
         response = client.post(printer.base_url + path, timeout=timeout)
     except requests.RequestException as exc:
         raise ControlError(f"Не удалось {CONTROL_TITLES[action]}: {exc}") from exc
+    finally:
+        if own_client:
+            client.close()
     if response.status_code >= 400:
         raise ControlError(
             f"Не удалось {CONTROL_TITLES[action]}: HTTP {response.status_code}"
@@ -375,7 +388,7 @@ def upload_file(
 ) -> dict:
     file_path = Path(file_path)
     own_session = session is None
-    session = session or requests.Session()
+    session = session or local_session()
     try:
         total = file_path.stat().st_size
         with ProgressFile(file_path, total, on_progress, cancel_event) as progress_file:
@@ -509,7 +522,7 @@ class BatchSender:
             pass
 
     def _run_printer(self, printer: Printer) -> None:
-        session = requests.Session()
+        session = local_session()
         status = "готово"
         try:
             for index, file_path in enumerate(self.files, start=1):

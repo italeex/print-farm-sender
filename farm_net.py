@@ -3,9 +3,12 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
+
+from farm_core import local_session
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -20,10 +23,20 @@ DEFAULT_PROBE_TIMEOUT = 0.35
 MAX_HOSTS = 1024
 FALLBACK_SUBNET = "192.168.1.0/24"
 
+_LOCAL = threading.local()
+
+
+def _session() -> requests.Session:
+    session = getattr(_LOCAL, "session", None)
+    if session is None:
+        session = local_session()
+        _LOCAL.session = session
+    return session
+
 
 def detect_ui(host, port, timeout=3.0) -> str:
     try:
-        response = requests.get(
+        response = _session().get(
             f"http://{host}:{port}/",
             headers={"User-Agent": USER_AGENT},
             timeout=timeout,
@@ -82,7 +95,7 @@ def _validate_subnet(subnet: str) -> ipaddress.IPv4Network:
 def _printer_name(host: str, port: int, timeout: float) -> str:
     fallback = f"Принтер {host.rsplit('.', 1)[-1]}"
     try:
-        response = requests.get(f"http://{host}:{port}{PRINTER_INFO_PATH}", timeout=timeout)
+        response = _session().get(f"http://{host}:{port}{PRINTER_INFO_PATH}", timeout=timeout)
         if response.status_code != 200:
             return fallback
         payload = response.json()
@@ -97,7 +110,7 @@ def _printer_name(host: str, port: int, timeout: float) -> str:
 
 def _probe_moonraker(host: str, port: int, timeout: float):
     try:
-        response = requests.get(f"http://{host}:{port}{SERVER_INFO_PATH}", timeout=timeout)
+        response = _session().get(f"http://{host}:{port}{SERVER_INFO_PATH}", timeout=timeout)
         if response.status_code != 200:
             return None
         payload = response.json()
